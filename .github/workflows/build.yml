@@ -1,0 +1,149 @@
+
+name: Build DH SQLite Android ARM64 patch
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  XERIAL_REF: "3.53.2.1"
+  SQLITE_VERSION: "3.53.2"
+  PATCH_VERSION: "0.1.0"
+  ANDROID_API: "26"
+  DH_SHA256: "8318e5629c7b2aa904b13fe1668899af53de8aee2d96e761bb2648994db1bfbc"
+  ZSTD_SHA256: "aaa840ebd5135aace90788628c8d6596fc17e8d8f79e18ee669c014ac8bd2394"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if [ ! -f scripts/build_native.sh ]; then
+            Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
+            [ -n "$Z" ] || { echo "Project ZIP missing"; exit 1; }
+            rm -rf /tmp/unz && mkdir /tmp/unz
+            unzip -q "$Z" -d /tmp/unz
+            ROOT="$(dirname "$(find /tmp/unz -name build_native.sh | head -1)")/.."
+            cp -r "$ROOT"/. .
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch Distant Horizons
+        run: |
+          DH_JAR="$(bash scripts/fetch_dh.sh | tail -1)"
+          echo "DH_JAR=$DH_JAR" >> "$GITHUB_ENV"
+
+      - name: Check DH loader
+        run: |
+          mkdir -p report
+          python3 scripts/check_dh_static.py "$DH_JAR" --report report/build.txt
+
+      - name: Prepare sources
+        run: |
+          OUT="$PWD/work/native" bash scripts/prepare_sources.sh
+
+      - name: Build Android library
+        run: |
+          bash scripts/build_native.sh android work/native work/android/libsqlitejdbc.so
+
+      - name: Verify Android library
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          python3 scripts/verify_elf.py work/android/libsqlitejdbc.so \
+            --required work/native/required_symbols.txt --android \
+            --readelf "$TC/bin/llvm-readelf" \
+            --nm "$TC/bin/llvm-nm" \
+            --stubs "$TC/sysroot/usr/lib/aarch64-linux-android/$ANDROID_API" \
+            --report report/build.txt
+          python3 scripts/check_not_copy.py work/android/libsqlitejdbc.so "$DH_JAR" compat/dh-zstd-android-0_1_0.jar --report report/build.txt
+
+      - name: Package patch
+        run: |
+          bash scripts/package_jar.sh work/android/libsqlitejdbc.so "work/out/dh-sqlite-android-$PATCH_VERSION.jar" "$PATCH_VERSION"
+          unzip -l "work/out/dh-sqlite-android-$PATCH_VERSION.jar" > work/jar-listing.txt
+          for p in fabric.mod.json dev/windmc/dhsqlite/DhSqliteAndroid.class dev/windmc/dhsqlite/SqliteBootstrap.class dh_sqlite/native/Linux-Android/aarch64/libsqlitejdbc.so dh-sqlite-android/build-info.properties; do
+            grep -q " $p\$" work/jar-listing.txt || { echo "Missing $p"; exit 1; }
+          done
+          unzip -p "work/out/dh-sqlite-android-$PATCH_VERSION.jar" fabric.mod.json | grep -q '"preLaunch"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            work/out/*.jar
+            work/android/libsqlitejdbc.so
+            report/build.txt
+
+  test:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if [ ! -f scripts/build_native.sh ]; then
+            Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
+            unzip -q "$Z" -d /tmp/unz
+            ROOT="$(dirname "$(find /tmp/unz -name build_native.sh | head -1)")/.."
+            cp -r "$ROOT"/. .
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Fetch DH
+        run: |
+          DH_JAR="$(bash scripts/fetch_dh.sh | tail -1)"
+          echo "DH_JAR=$DH_JAR" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output
+          path: dl
+
+      - name: Test source build
+        run: |
+          bash scripts/build_native.sh host work/native work/host/libsqlitejdbc.so
+          echo "Android binary still requires phone testing."
+
+  finalize:
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if [ ! -f scripts/check_coexist.py ]; then
+            Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
+            unzip -q "$Z" -d /tmp/unz
+            ROOT="$(dirname "$(find /tmp/unz -name check_coexist.py | head -1)")/.."
+            cp -r "$ROOT"/. .
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output
+          path: dl/build
+
+      - name: Check ZSTD coexistence
+        run: |
+          python3 scripts/check_coexist.py dl/build/work/out/dh-sqlite-android-*.jar compat/dh-zstd-android-0_1_0.jar "$ZSTD_SHA256"
+
+      - name: Upload release
+        uses: actions/upload-artifact@v4
+        with:
+          name: dh-sqlite-android-release
+          path: dl/build/
