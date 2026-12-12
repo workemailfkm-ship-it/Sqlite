@@ -5,11 +5,25 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      dh_jar_url:
+        description: "Direct DH jar URL if automatic download fails"
+        required: false
+        default: ""
+      xerial_ref:
+        description: "Xerial SQLite JDBC version"
+        required: false
+        default: "3.53.2.1"
+      version:
+        description: "Patch version"
+        required: false
+        default: "0.1.0"
 
 env:
-  XERIAL_REF: "3.53.2.1"
+  XERIAL_REF: ${{ github.event.inputs.xerial_ref || '3.53.2.1' }}
   SQLITE_VERSION: "3.53.2"
-  PATCH_VERSION: "0.1.0"
+  PATCH_VERSION: ${{ github.event.inputs.version || '0.1.0' }}
+  DH_JAR_URL: ${{ github.event.inputs.dh_jar_url }}
   ANDROID_API: "26"
   DH_SHA256: "8318e5629c7b2aa904b13fe1668899af53de8aee2d96e761bb2648994db1bfbc"
   ZSTD_SHA256: "aaa840ebd5135aace90788628c8d6596fc17e8d8f79e18ee669c014ac8bd2394"
@@ -24,8 +38,9 @@ jobs:
         run: |
           if [ ! -f scripts/build_native.sh ]; then
             Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
-            [ -n "$Z" ] || { echo "Project ZIP missing"; exit 1; }
-            rm -rf /tmp/unz && mkdir /tmp/unz
+            [ -n "$Z" ] || { echo "::error::Project ZIP missing"; exit 1; }
+            rm -rf /tmp/unz
+            mkdir /tmp/unz
             unzip -q "$Z" -d /tmp/unz
             ROOT="$(dirname "$(find /tmp/unz -name build_native.sh | head -1)")/.."
             cp -r "$ROOT"/. .
@@ -49,6 +64,7 @@ jobs:
       - name: Prepare sources
         run: |
           OUT="$PWD/work/native" bash scripts/prepare_sources.sh
+          ls -l work/native
 
       - name: Build Android library
         run: |
@@ -66,14 +82,19 @@ jobs:
             --report report/build.txt
           python3 scripts/check_not_copy.py work/android/libsqlitejdbc.so "$DH_JAR" compat/dh-zstd-android-0_1_0.jar --report report/build.txt
 
-      - name: Package patch
+      - name: Package compatibility jar
         run: |
           bash scripts/package_jar.sh work/android/libsqlitejdbc.so "work/out/dh-sqlite-android-$PATCH_VERSION.jar" "$PATCH_VERSION"
-          unzip -l "work/out/dh-sqlite-android-$PATCH_VERSION.jar" > work/jar-listing.txt
-          for p in fabric.mod.json dev/windmc/dhsqlite/DhSqliteAndroid.class dev/windmc/dhsqlite/SqliteBootstrap.class dh_sqlite/native/Linux-Android/aarch64/libsqlitejdbc.so dh-sqlite-android/build-info.properties; do
-            grep -q " $p\$" work/jar-listing.txt || { echo "Missing $p"; exit 1; }
+          unzip -l "work/out/dh-sqlite-android-$PATCH_VERSION.jar" | tee work/jar-listing.txt
+          for p in fabric.mod.json dev/windmc/dhsqlite/DhSqliteAndroid.class dev/windmc/dhsqlite/SqliteBootstrap.class \
+                   dh_sqlite/native/Linux-Android/aarch64/libsqlitejdbc.so dh-sqlite-android/build-info.properties; do
+            if grep -q " $p\$" work/jar-listing.txt; then echo "PASS | jar contains $p" >> report/build.txt
+            else echo "FAIL | jar missing $p" | tee -a report/build.txt; exit 1; fi
           done
           unzip -p "work/out/dh-sqlite-android-$PATCH_VERSION.jar" fabric.mod.json | grep -q '"preLaunch"'
+          unzip -p "work/out/dh-sqlite-android-$PATCH_VERSION.jar" dh-sqlite-android/build-info.properties | tee work/build-info.txt
+          want="$(sha256sum work/android/libsqlitejdbc.so | cut -d' ' -f1)"
+          grep -q "sha256=$want" work/build-info.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -93,6 +114,9 @@ jobs:
         run: |
           if [ ! -f scripts/build_native.sh ]; then
             Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
+            [ -n "$Z" ] || { echo "::error::Project ZIP missing"; exit 1; }
+            rm -rf /tmp/unz
+            mkdir /tmp/unz
             unzip -q "$Z" -d /tmp/unz
             ROOT="$(dirname "$(find /tmp/unz -name build_native.sh | head -1)")/.."
             cp -r "$ROOT"/. .
@@ -103,20 +127,57 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Fetch DH
+      - name: Fetch Distant Horizons
         run: |
           DH_JAR="$(bash scripts/fetch_dh.sh | tail -1)"
           echo "DH_JAR=$DH_JAR" >> "$GITHUB_ENV"
 
+      - name: Prepare sources for ARM64 functional tests
+        run: |
+          OUT="$PWD/work/native" bash scripts/prepare_sources.sh
+          ls -l work/native
+
       - uses: actions/download-artifact@v4
         with:
           name: build-output
-          path: dl
+          path: dl/build
 
-      - name: Test source build
+      - name: Build host test library
         run: |
+          mkdir -p report
           bash scripts/build_native.sh host work/native work/host/libsqlitejdbc.so
-          echo "Android binary still requires phone testing."
+          python3 scripts/verify_elf.py work/host/libsqlitejdbc.so \
+            --required work/native/required_symbols.txt \
+            --report report/test.txt
+
+      - name: Package test jar and compile smoke test
+        run: |
+          bash scripts/package_jar.sh work/host/libsqlitejdbc.so work/test/dh-sqlite-android-test.jar 0.0.0-test
+          mkdir -p work/test/classes
+          javac -cp work/test/dh-sqlite-android-test.jar -d work/test/classes test/SmokeTest.java
+
+      - name: Test bootstrap and SQLite operations
+        run: |
+          mkdir -p "$RUNNER_TEMP/jt"
+          CP="$DH_JAR:work/test/dh-sqlite-android-test.jar:work/test/classes"
+          java -Ddhsqlite.forceAndroid=true -Djava.io.tmpdir="$RUNNER_TEMP/jt" -cp "$CP" SmokeTest bootstrap 2>&1 | tee -a report/test.txt
+
+      - name: Test SQLite compile options parity
+        continue-on-error: true
+        run: |
+          CP="$DH_JAR:work/test/dh-sqlite-android-test.jar:work/test/classes"
+          java -Ddh_sqlite.lib.path="$PWD/work/native/dh_linux_aarch64" -Ddh_sqlite.lib.name=libsqlitejdbc.so -cp "$CP" SmokeTest options work/opts-dh.txt
+          java -Ddh_sqlite.lib.path="$PWD/work/host" -Ddh_sqlite.lib.name=libsqlitejdbc.so -cp "$CP" SmokeTest options work/opts-ours.txt
+          diff -u work/opts-dh.txt work/opts-ours.txt || true
+
+      - name: Distant Horizons integrity check
+        run: |
+          [ "$(sha256sum "$DH_JAR" | cut -d' ' -f1)" = "$DH_SHA256" ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-test
+          path: report/test.txt
 
   finalize:
     needs: [build, test]
@@ -128,6 +189,9 @@ jobs:
         run: |
           if [ ! -f scripts/check_coexist.py ]; then
             Z="$(ls -1 ./*.zip 2>/dev/null | head -1 || true)"
+            [ -n "$Z" ] || { echo "::error::Project ZIP missing"; exit 1; }
+            rm -rf /tmp/unz
+            mkdir /tmp/unz
             unzip -q "$Z" -d /tmp/unz
             ROOT="$(dirname "$(find /tmp/unz -name check_coexist.py | head -1)")/.."
             cp -r "$ROOT"/. .
@@ -138,12 +202,45 @@ jobs:
           name: build-output
           path: dl/build
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: report-test
+          path: dl/test
+
       - name: Check ZSTD coexistence
         run: |
-          python3 scripts/check_coexist.py dl/build/work/out/dh-sqlite-android-*.jar compat/dh-zstd-android-0_1_0.jar "$ZSTD_SHA256"
+          python3 scripts/check_coexist.py dl/build/work/out/dh-sqlite-android-*.jar compat/dh-zstd-android-0_1_0.jar "$ZSTD_SHA256" --report dl/build/report/build.txt
 
-      - name: Upload release
-        uses: actions/upload-artifact@v4
+      - name: Assemble release bundle
+        run: |
+          mkdir -p release
+          cp dl/build/work/out/*.jar release/
+          cp dl/build/work/android/libsqlitejdbc.so release/libsqlitejdbc-android-arm64.so
+          R=release/VERIFICATION_REPORT.md
+          {
+            echo "# DH SQLite Android ARM64 verification report"
+            echo
+            echo "SQLite $SQLITE_VERSION, Xerial $XERIAL_REF, Android API $ANDROID_API."
+            echo
+            echo "## Build checks"
+            grep -E '^(PASS|FAIL|WARN|INFO)' dl/build/report/build.txt || true
+            echo
+            echo "## Test checks"
+            cat dl/test/test.txt
+            echo
+            echo "## Phone testing still required"
+            echo "- Actual Android Bionic library loading."
+            echo "- Fabric preLaunch timing on MJLauncher."
+            echo "- SQLite file I/O on Android."
+            echo "- Distant Horizons startup without critical setup error."
+            echo "- ZSTD patch loading alongside this patch."
+            echo
+            echo "The Linux ARM64 test uses a glibc build. It does not execute the Android Bionic binary."
+          } > "$R"
+          (cd release && sha256sum * > SHA256SUMS)
+          cat "$R" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
         with:
           name: dh-sqlite-android-release
-          path: dl/build/
+          path: release/
